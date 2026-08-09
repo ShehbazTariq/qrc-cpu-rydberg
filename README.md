@@ -89,14 +89,19 @@ hit, saves/restores a checkpoint, and evaluates the chronological test split.
 
 The executed
 [multicore scaling study](notebooks/multicore_scaling_n2_n10.ipynb) compares
-one process with four controlled worker processes from 2–10 atoms, then
-strong-scales a fixed 10-atom workload over 1, 2, 4, and 8 workers.
+serial execution with the automatic serial/thread planner from 2–10 atoms,
+then strong-scales a fixed 10-atom workload over 1, 2, 4, and 8 threads. The
+executed [wall-time objective study](notebooks/wall_time_objective_optimization.ipynb)
+also compares threads with processes, selects a measured worker count, and
+enforces exact numerical parity.
 
 ## Performance model
 
 - Samples are batched into one `np.linalg.eigh` call.
-- Independent sample chunks can run in isolated processes with one BLAS thread
-  per worker. `n_jobs=1` remains the safe default.
+- The automatic planner keeps small jobs serial and runs sufficiently expensive
+  independent sample chunks in a persistent shared-memory thread pool. NumPy
+  releases the GIL in the eigensolver, and each worker gets one BLAS thread.
+- Explicit process execution remains available when isolation is required.
 - Probe times are a broadcasted phase axis; there is no sample or time loop.
 - Hamiltonian construction is a broadcast plus a vectorized diagonal update.
 - Pauli expectations use bit flips and phases rather than dense operators.
@@ -120,8 +125,8 @@ python benchmarks/benchmark_multicore.py
 
 ## Multicore execution
 
-Outer process parallelism helps only when each chunk is expensive enough to
-amortize pool startup and result collection. Use it explicitly:
+Outer parallelism helps only when each chunk is expensive enough to amortize
+dispatch and result collection. The automatic policy is:
 
 ```python
 evolver = BatchedExactEvolver(
@@ -129,15 +134,19 @@ evolver = BatchedExactEvolver(
     probe_times=np.linspace(0.1, 0.8, 8),
     n_jobs=4,                    # -1 uses every affinity-visible CPU
     blas_threads_per_worker=1,  # prevents nested OpenBLAS/MKL teams
+    parallel_backend="auto",    # serial below break-even, threads above it
 )
 ```
 
 The included study uses identical 16-sample/four-probe Z/ZZ workloads. On its
-recorded host, four workers were slower through `N=8`, then achieved about
-2.1x at `N=9` and 3.1x at `N=10`. At fixed `N=10`, eight workers achieved
-about 4.25x. These numbers are evidence for the approach, not universal
-constants: rerun the notebook on the target laptop or compute node. See
-[docs/multicore.md](docs/multicore.md) for the resource policy.
+recorded host, the planner stayed serial for `N=2`–`6`; four threads achieved
+about 1.8x at `N=7`, 2.8x at `N=8`, 3.3x at `N=9`, and 3.5x at `N=10`. At
+fixed `N=10`, eight threads achieved about 6.3x for evolution plus Z/ZZ
+readout. In the evolution-only objective study, eight threads achieved 6.6x at
+82.7% efficiency versus 4.7x and 58.2% for eight processes, with zero observed
+numerical discrepancy. These numbers are evidence for the approach, not
+universal constants: rerun the notebooks on the target laptop or compute node.
+See [docs/multicore.md](docs/multicore.md) for the resource policy and tuner.
 
 ## Hardware interpretation
 
@@ -158,6 +167,7 @@ python -m ruff check src tests benchmarks
 python -m pytest -q
 python -m json.tool notebooks/santa_fe_end_to_end.ipynb >/dev/null
 python -m json.tool notebooks/multicore_scaling_n2_n10.ipynb >/dev/null
+python -m json.tool notebooks/wall_time_objective_optimization.ipynb >/dev/null
 ```
 
 Released under the MIT License.

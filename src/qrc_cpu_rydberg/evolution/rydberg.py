@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from .parallel import ExecutionPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +162,12 @@ class BatchedExactEvolver:
     n_jobs: int = 1
     blas_threads_per_worker: int = 1
     chunks_per_worker: int = 1
+    parallel_backend: Literal["auto", "thread", "process"] = "auto"
+    min_parallel_work: int = 8_000_000
     start_method: str | None = None
+    _executor: Any = field(default=None, init=False, repr=False)
+    _executor_backend: str | None = field(default=None, init=False, repr=False)
+    _executor_workers: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         times = np.asarray(self.probe_times, dtype=np.float64).reshape(-1)
@@ -171,6 +180,10 @@ class BatchedExactEvolver:
             raise ValueError("n_jobs must be -1 or a positive integer")
         if self.blas_threads_per_worker <= 0 or self.chunks_per_worker <= 0:
             raise ValueError("BLAS threads and chunks per worker must be positive")
+        if self.parallel_backend not in {"auto", "thread", "process"}:
+            raise ValueError("parallel_backend must be auto, thread, or process")
+        if self.min_parallel_work < 0:
+            raise ValueError("min_parallel_work must be non-negative")
         if self.start_method not in {None, "fork", "forkserver", "spawn"}:
             raise ValueError("unsupported multiprocessing start method")
         if self.initial_state is None:
@@ -196,14 +209,29 @@ class BatchedExactEvolver:
             return np.empty(
                 (0, len(self.probe_times), self.system.dimension), dtype=np.complex128
             )
-        if self.n_jobs == 1 or len(controls) == 1:
-            from threadpoolctl import threadpool_limits
+        from .parallel import evolve_with_plan, plan_execution
 
-            with threadpool_limits(limits=self.blas_threads_per_worker, user_api="blas"):
-                return self._evolve_vectorized(controls)
-        from .parallel import evolve_in_processes
+        return evolve_with_plan(self, controls, plan_execution(self, len(controls)))
 
-        return evolve_in_processes(self, controls)
+    def execution_plan(self, n_samples: int) -> ExecutionPlan:
+        """Explain the resolved serial/thread/process wall-time plan."""
+        if n_samples < 0:
+            raise ValueError("n_samples must be non-negative")
+        from .parallel import plan_execution
+
+        return plan_execution(self, n_samples)
+
+    def close(self) -> None:
+        """Release a persistent thread/process pool, if one was created."""
+        from .parallel import close_executor
+
+        close_executor(self)
+
+    def __enter__(self) -> BatchedExactEvolver:
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self.close()
 
     def _evolve_vectorized(self, detunings: np.ndarray) -> np.ndarray:
         """Numerical kernel used by the parent process and isolated workers."""
@@ -234,6 +262,8 @@ class BatchedExactEvolver:
             "n_jobs": self.n_jobs,
             "blas_threads_per_worker": self.blas_threads_per_worker,
             "chunks_per_worker": self.chunks_per_worker,
+            "parallel_backend": self.parallel_backend,
+            "min_parallel_work": self.min_parallel_work,
             "start_method": self.start_method,
         }
 
@@ -249,5 +279,10 @@ class BatchedExactEvolver:
             n_jobs=int(config.get("n_jobs", 1)),
             blas_threads_per_worker=int(config.get("blas_threads_per_worker", 1)),
             chunks_per_worker=int(config.get("chunks_per_worker", 1)),
-            start_method=config.get("start_method"),
+            parallel_backend=cast(
+                Literal["auto", "thread", "process"],
+                config.get("parallel_backend", "auto"),
+            ),
+            min_parallel_work=int(config.get("min_parallel_work", 8_000_000)),
+            start_method=cast(str | None, config.get("start_method")),
         )

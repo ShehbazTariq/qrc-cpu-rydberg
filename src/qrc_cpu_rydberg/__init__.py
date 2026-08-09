@@ -11,8 +11,15 @@ from .encoding import LocalDetuningEncoder
 from .evolution import (
     AquilaHardware,
     BatchedExactEvolver,
+    ExecutionPlan,
     RydbergSystem,
     available_cpu_count,
+)
+from .execution_objective import (
+    ExecutionObjective,
+    ExecutionTrial,
+    ExecutionTuningResult,
+    tune_execution,
 )
 from .pipeline import PipelineRun, QRCPipeline
 from .preprocessing import ForecastingDataset, SantaFePreprocessor
@@ -21,6 +28,10 @@ from .readout import PauliObservableBank, RidgeReadout
 __all__ = [
     "AquilaHardware",
     "BatchedExactEvolver",
+    "ExecutionPlan",
+    "ExecutionObjective",
+    "ExecutionTrial",
+    "ExecutionTuningResult",
     "FeatureCache",
     "ForecastingDataset",
     "LocalDetuningEncoder",
@@ -35,6 +46,7 @@ __all__ = [
     "benchmark_multicore_scaling",
     "benchmark_worker_scaling",
     "load_santa_fe",
+    "tune_execution",
 ]
 
 __version__ = "0.1.0"

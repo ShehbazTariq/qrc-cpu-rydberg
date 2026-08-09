@@ -41,8 +41,40 @@ def test_process_parallel_evolution_matches_single_process() -> None:
     controls = np.random.default_rng(4).uniform(-1.0, 1.0, size=(8, 2))
     times = np.asarray([0.1, 0.3, 0.7])
     serial = BatchedExactEvolver(system, times, n_jobs=1).evolve(controls)
-    parallel = BatchedExactEvolver(system, times, n_jobs=2).evolve(controls)
+    with BatchedExactEvolver(
+        system,
+        times,
+        n_jobs=2,
+        parallel_backend="process",
+        min_parallel_work=0,
+    ) as evolver:
+        parallel = evolver.evolve(controls)
     np.testing.assert_allclose(parallel, serial, atol=1e-12)
+
+
+def test_thread_parallel_evolution_matches_single_process() -> None:
+    system = RydbergSystem.aquila_chain(6)
+    controls = np.random.default_rng(8).uniform(-1.0, 1.0, size=(16, 6))
+    times = np.asarray([0.1, 0.3])
+    serial = BatchedExactEvolver(system, times, n_jobs=1).evolve(controls)
+    with BatchedExactEvolver(
+        system,
+        times,
+        n_jobs=2,
+        parallel_backend="thread",
+        min_parallel_work=0,
+    ) as evolver:
+        parallel = evolver.evolve(controls)
+    np.testing.assert_allclose(parallel, serial, atol=1e-12)
+
+
+def test_auto_plan_avoids_dispatch_below_break_even() -> None:
+    system = RydbergSystem.aquila_chain(6)
+    evolver = BatchedExactEvolver(system, np.asarray([0.1]), n_jobs=4)
+    assert evolver.execution_plan(4).backend == "serial"
+    plan = evolver.execution_plan(64)
+    assert plan.backend == "thread"
+    assert plan.workers == 4
 
 
 def test_parallel_settings_do_not_change_physics_identity() -> None:
