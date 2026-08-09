@@ -38,15 +38,27 @@ exp(-i * probe_times[:, None] * eigenvalues[None, :]).
 This avoids repeated matrix exponentials and remains exactly unitary up to
 floating-point error.
 
-`BatchedExactEvolver(n_jobs>1)` splits only the independent sample axis across
-processes. Each worker retains the same vectorized sample/probe kernel and is
-pinned to `blas_threads_per_worker` threads (one by default). Worker count is
-capped by CPU affinity and sample count. Output chunks are concatenated in
-input order, and single/parallel parity is tested.
+`BatchedExactEvolver(n_jobs>1)` splits only the independent sample axis. In
+`auto` mode it estimates work as `samples * (2**N)**3`, stays serial below the
+dispatch break-even, and otherwise uses a persistent shared-memory thread pool.
+NumPy releases the GIL during the eigensolve, so threads avoid process
+serialization while retaining concurrent native execution. Explicit process
+execution is available for isolation. Every worker retains the same vectorized
+sample/probe kernel and is pinned to `blas_threads_per_worker` BLAS threads
+(one by default). Worker count is capped by CPU affinity and sample count.
+Output chunks are concatenated in input order, and serial/thread/process parity
+is tested.
 
-Performance-only settings (`n_jobs`, worker BLAS threads, chunk count, and
-process start method) are stored in checkpoints but excluded from feature
-cache identity because they cannot change the numerical feature definition.
+Performance-only settings (`n_jobs`, backend, dispatch threshold, worker BLAS
+threads, chunk count, and process start method) are stored in checkpoints but
+excluded from feature cache identity because they cannot change the numerical
+feature definition.
+
+`tune_execution` measures serial, thread, and optionally process candidates on
+a representative encoded batch. It minimizes normalized wall time plus an
+optional parallel-efficiency penalty, subject to a hard maximum-difference
+constraint. The selected plan is serializable and can be applied without
+changing any physical configuration.
 
 ## Feature identity
 

@@ -1,4 +1,4 @@
-"""CLI for the laptop-friendly N=2..10 process-scaling study."""
+"""CLI for the laptop-friendly N=2..10 wall-time scaling study."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ def main() -> None:
             f"N={row['n_atoms']:2d} dim={row['hilbert_dimension']:4d} "
             f"serial={row['serial_seconds']:.4f}s "
             f"parallel={row['parallel_seconds']:.4f}s "
-            f"speedup={row['speedup']:.2f}x workers={row['workers']}"
+            f"speedup={row['speedup']:.2f}x backend={row['backend']} "
+            f"workers={row['workers']}"
         )
 
 

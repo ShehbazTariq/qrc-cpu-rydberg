@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from statistics import median
 from time import perf_counter
+from typing import Literal
 
 import numpy as np
 
@@ -25,16 +26,17 @@ def benchmark_multicore_scaling(
     *,
     n_samples: int = 16,
     n_jobs: int = 4,
+    parallel_backend: Literal["auto", "thread", "process"] = "auto",
     probe_times: tuple[float, ...] = (0.2, 0.4, 0.6, 0.8),
     repeats: int = 2,
     seed: int = 0,
-) -> list[dict[str, float | int]]:
-    """Strong-scaling study for identical serial and process-parallel QRC work.
+) -> list[dict[str, float | int | str]]:
+    """Compare serial with resolved parallel QRC work from 2--10 atoms.
 
-    Timings include process-pool startup and result collection. Both paths use
-    one BLAS thread per process, making the comparison immune to nested BLAS
-    oversubscription. Each timed path includes exact evolution plus the same
-    hardware-direct Z/ZZ observable readout.
+    Timings include executor startup and result collection. Both paths use one
+    BLAS thread per worker, making the comparison immune to nested BLAS
+    oversubscription. ``parallel_backend="auto"`` uses the wall-time planner:
+    serial below dispatch break-even and shared-memory threads above it.
     """
     if not atom_counts or any(not 2 <= value <= 10 for value in atom_counts):
         raise ValueError("atom_counts must be a non-empty subset of [2, 10]")
@@ -42,7 +44,7 @@ def benchmark_multicore_scaling(
         raise ValueError("n_samples and repeats must be positive")
     times = np.asarray(probe_times, dtype=np.float64)
     rng = np.random.default_rng(seed)
-    rows: list[dict[str, float | int]] = []
+    rows: list[dict[str, float | int | str]] = []
 
     for n_atoms in atom_counts:
         system = RydbergSystem.aquila_chain(n_atoms)
@@ -58,8 +60,10 @@ def benchmark_multicore_scaling(
             n_jobs=workers,
             blas_threads_per_worker=1,
             chunks_per_worker=1,
+            parallel_backend=parallel_backend,
         )
         observables = PauliObservableBank.z_and_zz(n_atoms)
+        plan = parallel.execution_plan(n_samples)
 
         # Warm only the numerical kernels. Pool startup intentionally remains in
         # the parallel measurement because it is real end-to-end overhead.
@@ -84,6 +88,13 @@ def benchmark_multicore_scaling(
 
         serial_seconds = median(serial_timings)
         parallel_seconds = median(parallel_timings)
+        parallel.close()
+        if plan.backend == "serial":
+            # Both objects resolved to the identical serial kernel. Reporting
+            # sub-millisecond timer noise as speedup would be misleading.
+            parallel_seconds = serial_seconds
+            parallel_states = serial_states
+            parallel_features = serial_features
         speedup = serial_seconds / parallel_seconds
         rows.append(
             {
@@ -93,13 +104,15 @@ def benchmark_multicore_scaling(
                 "probes": len(times),
                 "observables": len(observables.names),
                 "features_per_sample": len(observables.names) * len(times),
-                "workers": workers,
+                "requested_workers": workers,
+                "workers": plan.workers,
+                "backend": plan.backend,
                 "serial_seconds": serial_seconds,
                 "parallel_seconds": parallel_seconds,
                 "serial_samples_per_second": n_samples / serial_seconds,
                 "parallel_samples_per_second": n_samples / parallel_seconds,
                 "speedup": speedup,
-                "parallel_efficiency": speedup / workers,
+                "parallel_efficiency": min(1.0, speedup / plan.workers),
                 "max_state_difference": float(
                     np.max(np.abs(serial_states - parallel_states))
                 ),
@@ -122,7 +135,7 @@ def benchmark_environment() -> dict[str, object]:
     return {
         "available_cpus": available_cpu_count(),
         "threadpools": threadpool_info(),
-        "policy": "one BLAS thread per Python process",
+        "policy": "one outer executor with one BLAS thread per worker",
     }
 
 
@@ -130,12 +143,13 @@ def benchmark_worker_scaling(
     n_atoms: int = 10,
     *,
     worker_counts: tuple[int, ...] = (1, 2, 4, 8),
+    parallel_backend: Literal["thread", "process"] = "thread",
     n_samples: int = 16,
     probe_times: tuple[float, ...] = (0.2, 0.4, 0.6, 0.8),
     repeats: int = 1,
     seed: int = 0,
-) -> list[dict[str, float | int]]:
-    """Strong-scale one fixed atom-count workload over process counts."""
+) -> list[dict[str, float | int | str]]:
+    """Strong-scale one fixed atom-count workload over worker counts."""
     if not 2 <= n_atoms <= 10:
         raise ValueError("n_atoms must be in [2, 10]")
     if not worker_counts or any(value <= 0 for value in worker_counts):
@@ -158,7 +172,7 @@ def benchmark_worker_scaling(
         serial_timings.append(perf_counter() - started)
     serial_seconds = median(serial_timings)
 
-    rows: list[dict[str, float | int]] = []
+    rows: list[dict[str, float | int | str]] = []
     for requested in worker_counts:
         workers = resolve_n_jobs(requested, n_samples)
         if workers == 1:
@@ -171,6 +185,8 @@ def benchmark_worker_scaling(
                 n_jobs=workers,
                 blas_threads_per_worker=1,
                 chunks_per_worker=1,
+                parallel_backend=parallel_backend,
+                min_parallel_work=0,
             )
             timings: list[float] = []
             features = None
@@ -178,6 +194,7 @@ def benchmark_worker_scaling(
                 started = perf_counter()
                 _states, features = _feature_bank(parallel, detunings, observables)
                 timings.append(perf_counter() - started)
+            parallel.close()
             elapsed = median(timings)
             difference = float(np.max(np.abs(reference_features - features)))
         speedup = serial_seconds / elapsed
@@ -185,6 +202,7 @@ def benchmark_worker_scaling(
             {
                 "n_atoms": n_atoms,
                 "samples": n_samples,
+                "backend": "serial" if workers == 1 else parallel_backend,
                 "workers": workers,
                 "seconds": elapsed,
                 "speedup": speedup,
