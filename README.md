@@ -41,7 +41,8 @@ source .venv/bin/activate
 python -m pip install -e ".[notebook,dev]"
 ```
 
-The core runtime dependency is NumPy only.
+The core runtime dependencies are NumPy and the lightweight `threadpoolctl`
+package used to prevent BLAS oversubscription. There is no GPU dependency.
 
 ## Minimal example
 
@@ -86,9 +87,16 @@ explains the experimental parameters, probes every configured time, simulates
 all `4**N` Pauli observables, ranks observable importance, demonstrates a cache
 hit, saves/restores a checkpoint, and evaluates the chronological test split.
 
+The executed
+[multicore scaling study](notebooks/multicore_scaling_n2_n10.ipynb) compares
+one process with four controlled worker processes from 2–10 atoms, then
+strong-scales a fixed 10-atom workload over 1, 2, 4, and 8 workers.
+
 ## Performance model
 
 - Samples are batched into one `np.linalg.eigh` call.
+- Independent sample chunks can run in isolated processes with one BLAS thread
+  per worker. `n_jobs=1` remains the safe default.
 - Probe times are a broadcasted phase axis; there is no sample or time loop.
 - Hamiltonian construction is a broadcast plus a vectorized diagonal update.
 - Pauli expectations use bit flips and phases rather than dense operators.
@@ -107,7 +115,29 @@ Run the local throughput benchmark with:
 
 ```bash
 python benchmarks/benchmark_cpu.py
+python benchmarks/benchmark_multicore.py
 ```
+
+## Multicore execution
+
+Outer process parallelism helps only when each chunk is expensive enough to
+amortize pool startup and result collection. Use it explicitly:
+
+```python
+evolver = BatchedExactEvolver(
+    system,
+    probe_times=np.linspace(0.1, 0.8, 8),
+    n_jobs=4,                    # -1 uses every affinity-visible CPU
+    blas_threads_per_worker=1,  # prevents nested OpenBLAS/MKL teams
+)
+```
+
+The included study uses identical 16-sample/four-probe Z/ZZ workloads. On its
+recorded host, four workers were slower through `N=8`, then achieved about
+2.1x at `N=9` and 3.1x at `N=10`. At fixed `N=10`, eight workers achieved
+about 4.25x. These numbers are evidence for the approach, not universal
+constants: rerun the notebook on the target laptop or compute node. See
+[docs/multicore.md](docs/multicore.md) for the resource policy.
 
 ## Hardware interpretation
 
@@ -127,6 +157,7 @@ be treated as ideal-simulator diagnostics, not direct Aquila measurements.
 python -m ruff check src tests benchmarks
 python -m pytest -q
 python -m json.tool notebooks/santa_fe_end_to_end.ipynb >/dev/null
+python -m json.tool notebooks/multicore_scaling_n2_n10.ipynb >/dev/null
 ```
 
 Released under the MIT License.

@@ -38,6 +38,16 @@ exp(-i * probe_times[:, None] * eigenvalues[None, :]).
 This avoids repeated matrix exponentials and remains exactly unitary up to
 floating-point error.
 
+`BatchedExactEvolver(n_jobs>1)` splits only the independent sample axis across
+processes. Each worker retains the same vectorized sample/probe kernel and is
+pinned to `blas_threads_per_worker` threads (one by default). Worker count is
+capped by CPU affinity and sample count. Output chunks are concatenated in
+input order, and single/parallel parity is tested.
+
+Performance-only settings (`n_jobs`, worker BLAS threads, chunk count, and
+process start method) are stored in checkpoints but excluded from feature
+cache identity because they cannot change the numerical feature definition.
+
 ## Feature identity
 
 Feature cache keys cover encoded array content, encoding parameters, physical

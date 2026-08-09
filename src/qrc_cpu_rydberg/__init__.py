@@ -1,9 +1,19 @@
 """Fast CPU-only Rydberg quantum reservoir computing."""
 
+from .benchmarks import (
+    benchmark_environment,
+    benchmark_multicore_scaling,
+    benchmark_worker_scaling,
+)
 from .cache import FeatureCache
 from .datasets import load_santa_fe
 from .encoding import LocalDetuningEncoder
-from .evolution import AquilaHardware, BatchedExactEvolver, RydbergSystem
+from .evolution import (
+    AquilaHardware,
+    BatchedExactEvolver,
+    RydbergSystem,
+    available_cpu_count,
+)
 from .pipeline import PipelineRun, QRCPipeline
 from .preprocessing import ForecastingDataset, SantaFePreprocessor
 from .readout import PauliObservableBank, RidgeReadout
@@ -20,6 +30,10 @@ __all__ = [
     "RidgeReadout",
     "RydbergSystem",
     "SantaFePreprocessor",
+    "available_cpu_count",
+    "benchmark_environment",
+    "benchmark_multicore_scaling",
+    "benchmark_worker_scaling",
     "load_santa_fe",
 ]
 

@@ -20,7 +20,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: Physics",
 ]
-dependencies = ["numpy>=1.26"]
+dependencies = ["numpy>=1.26", "threadpoolctl>=3.1"]
 
 [project.optional-dependencies]
 notebook = ["ipykernel>=6", "jupyter>=1", "matplotlib>=3.8"]

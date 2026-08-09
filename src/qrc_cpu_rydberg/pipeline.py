@@ -76,7 +76,8 @@ class QRCPipeline:
     def _stage_descriptor(self) -> dict[str, object]:
         return {
             "encoding": self.encoding.to_config(),
-            "evolution": self.evolution.to_config(),
+            # Worker count and BLAS thread policy change wall time, not features.
+            "evolution": self.evolution.physics_config(),
             "observables": self.observable_bank.to_config(),
             "flatten_order": "observable-major",
         }

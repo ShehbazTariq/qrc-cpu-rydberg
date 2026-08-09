@@ -155,6 +155,10 @@ class BatchedExactEvolver:
     system: RydbergSystem
     probe_times: np.ndarray
     initial_state: np.ndarray | None = None
+    n_jobs: int = 1
+    blas_threads_per_worker: int = 1
+    chunks_per_worker: int = 1
+    start_method: str | None = None
 
     def __post_init__(self) -> None:
         times = np.asarray(self.probe_times, dtype=np.float64).reshape(-1)
@@ -163,6 +167,12 @@ class BatchedExactEvolver:
         if times[-1] > 4.0:
             raise ValueError("probe times exceed the 4 µs Aquila evolution window")
         self.probe_times = times
+        if self.n_jobs == 0 or self.n_jobs < -1:
+            raise ValueError("n_jobs must be -1 or a positive integer")
+        if self.blas_threads_per_worker <= 0 or self.chunks_per_worker <= 0:
+            raise ValueError("BLAS threads and chunks per worker must be positive")
+        if self.start_method not in {None, "fork", "forkserver", "spawn"}:
+            raise ValueError("unsupported multiprocessing start method")
         if self.initial_state is None:
             state = np.zeros(self.system.dimension, dtype=np.complex128)
             state[0] = 1.0
@@ -177,6 +187,26 @@ class BatchedExactEvolver:
             self.initial_state = state
 
     def evolve(self, detunings: np.ndarray) -> np.ndarray:
+        controls = np.asarray(detunings, dtype=np.float64)
+        if controls.ndim != 2 or controls.shape[1] != self.system.n_atoms:
+            raise ValueError(
+                f"detunings must have shape (samples, {self.system.n_atoms})"
+            )
+        if len(controls) == 0:
+            return np.empty(
+                (0, len(self.probe_times), self.system.dimension), dtype=np.complex128
+            )
+        if self.n_jobs == 1 or len(controls) == 1:
+            from threadpoolctl import threadpool_limits
+
+            with threadpool_limits(limits=self.blas_threads_per_worker, user_api="blas"):
+                return self._evolve_vectorized(controls)
+        from .parallel import evolve_in_processes
+
+        return evolve_in_processes(self, controls)
+
+    def _evolve_vectorized(self, detunings: np.ndarray) -> np.ndarray:
+        """Numerical kernel used by the parent process and isolated workers."""
         matrices = self.system.hamiltonians(detunings)
         eigenvalues, eigenvectors = np.linalg.eigh(matrices)
         coefficients = np.einsum(
@@ -189,12 +219,22 @@ class BatchedExactEvolver:
             "bij,btj->bti", eigenvectors, phases * coefficients[:, None, :], optimize=True
         )
 
-    def to_config(self) -> dict[str, object]:
+    def physics_config(self) -> dict[str, object]:
+        """Numerical-result identity, excluding performance-only settings."""
         return {
             "system": self.system.to_config(),
             "probe_times": self.probe_times.tolist(),
             "initial_state_real": np.real(self.initial_state).tolist(),
             "initial_state_imag": np.imag(self.initial_state).tolist(),
+        }
+
+    def to_config(self) -> dict[str, object]:
+        return {
+            **self.physics_config(),
+            "n_jobs": self.n_jobs,
+            "blas_threads_per_worker": self.blas_threads_per_worker,
+            "chunks_per_worker": self.chunks_per_worker,
+            "start_method": self.start_method,
         }
 
     @classmethod
@@ -206,4 +246,8 @@ class BatchedExactEvolver:
             system=RydbergSystem.from_config(config["system"]),
             probe_times=np.asarray(config["probe_times"], dtype=np.float64),
             initial_state=initial,
+            n_jobs=int(config.get("n_jobs", 1)),
+            blas_threads_per_worker=int(config.get("blas_threads_per_worker", 1)),
+            chunks_per_worker=int(config.get("chunks_per_worker", 1)),
+            start_method=config.get("start_method"),
         )
