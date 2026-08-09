@@ -1,0 +1,209 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+@dataclass(frozen=True, slots=True)
+class AquilaHardware:
+    """Aquila-scale constraints in µm, µs, and rad/µs.
+
+    Values follow the neutral-atom parameters used by Kornjača et al.
+    (arXiv:2407.02553): C6 = 2π × 862690 MHz µm⁶, Ω <= 2π × 2.5 MHz,
+    |global detuning| <= 2π × 20 MHz, local amplitude <= 2π × 8 MHz,
+    minimum spacing 4 µm, and total evolution time <= 4 µs.
+    """
+
+    c6: float = 2.0 * np.pi * 862_690.0
+    rabi_max: float = 2.0 * np.pi * 2.5
+    global_detuning_max: float = 2.0 * np.pi * 20.0
+    local_detuning_max: float = 2.0 * np.pi * 8.0
+    min_spacing: float = 4.0
+    max_time: float = 4.0
+
+    def blockade_radius(self, omega: float) -> float:
+        if not 0.0 < omega <= self.rabi_max:
+            raise ValueError("omega is outside the Aquila-scale range")
+        return float((self.c6 / omega) ** (1.0 / 6.0))
+
+    def universal_spacing(self, omega: float, ratio: float = 0.98) -> float:
+        if ratio <= 0.0:
+            raise ValueError("blockade-to-spacing ratio must be positive")
+        return self.blockade_radius(omega) / ratio
+
+
+@dataclass(slots=True)
+class RydbergSystem:
+    """Static physical Rydberg Hamiltonian components for CPU simulation.
+
+    The angular-frequency Hamiltonian is
+    ``H = Ω/2 ΣX_i + Σ_{i<j} C6/r_ij^6 n_i n_j - Σ_i Δ_i n_i``.
+    Only the diagonal depends on an encoded sample.
+    """
+
+    positions: np.ndarray
+    omega: float
+    c6: float
+    max_dense_atoms: int = 10
+    bits: np.ndarray = field(init=False, repr=False)
+    interaction_matrix: np.ndarray = field(init=False, repr=False)
+    interaction_diagonal: np.ndarray = field(init=False, repr=False)
+    drive_matrix: np.ndarray = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        coordinates = np.asarray(self.positions, dtype=np.float64)
+        if coordinates.ndim == 1:
+            coordinates = coordinates[:, None]
+        if coordinates.ndim != 2 or coordinates.shape[0] == 0:
+            raise ValueError("positions must have shape (atoms, dimensions)")
+        if len(coordinates) > self.max_dense_atoms:
+            raise ValueError(
+                f"dense exact CPU evolution is capped at {self.max_dense_atoms} atoms"
+            )
+        if self.omega <= 0.0 or self.c6 <= 0.0:
+            raise ValueError("omega and c6 must be positive")
+        separation = coordinates[:, None, :] - coordinates[None, :, :]
+        distances = np.linalg.norm(separation, axis=-1)
+        duplicates = (distances == 0.0) & ~np.eye(len(coordinates), dtype=bool)
+        if np.any(duplicates):
+            raise ValueError("positions must not contain duplicate atoms")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            interaction = self.c6 / distances**6
+        np.fill_diagonal(interaction, 0.0)
+        self.positions = coordinates
+        self.interaction_matrix = interaction
+
+        n_atoms = len(coordinates)
+        dim = 2**n_atoms
+        basis = np.arange(dim, dtype=np.int64)
+        sites = np.arange(n_atoms, dtype=np.int64)
+        self.bits = ((basis[:, None] >> sites) & 1).astype(np.float64)
+        upper = np.triu(interaction, k=1)
+        self.interaction_diagonal = np.einsum(
+            "bi,ij,bj->b", self.bits, upper, self.bits, optimize=True
+        )
+        rows = np.repeat(basis, n_atoms)
+        columns = (basis[:, None] ^ (1 << sites)[None, :]).reshape(-1)
+        drive = np.zeros((dim, dim), dtype=np.float64)
+        drive[rows, columns] = self.omega / 2.0
+        self.drive_matrix = drive
+
+    @property
+    def n_atoms(self) -> int:
+        return len(self.positions)
+
+    @property
+    def dimension(self) -> int:
+        return 2**self.n_atoms
+
+    @classmethod
+    def aquila_chain(
+        cls,
+        n_atoms: int,
+        *,
+        omega: float = 2.0 * np.pi * 2.5,
+        spacing: float | None = None,
+        hardware: AquilaHardware | None = None,
+    ) -> RydbergSystem:
+        device = hardware or AquilaHardware()
+        resolved_spacing = device.universal_spacing(omega) if spacing is None else spacing
+        if resolved_spacing < device.min_spacing:
+            raise ValueError("spacing is below the Aquila hardware minimum")
+        positions = np.arange(n_atoms, dtype=np.float64)[:, None] * resolved_spacing
+        return cls(positions=positions, omega=omega, c6=device.c6)
+
+    def hamiltonians(self, detunings: np.ndarray) -> np.ndarray:
+        controls = np.asarray(detunings, dtype=np.float64)
+        if controls.ndim != 2 or controls.shape[1] != self.n_atoms:
+            raise ValueError(f"detunings must have shape (samples, {self.n_atoms})")
+        diagonals = self.interaction_diagonal[None, :] - controls @ self.bits.T
+        matrices = np.broadcast_to(
+            self.drive_matrix, (len(controls), self.dimension, self.dimension)
+        ).copy()
+        indices = np.arange(self.dimension)
+        matrices[:, indices, indices] = diagonals
+        return matrices
+
+    def to_config(self) -> dict[str, object]:
+        return {
+            "positions": self.positions.tolist(),
+            "omega": self.omega,
+            "c6": self.c6,
+            "max_dense_atoms": self.max_dense_atoms,
+        }
+
+    @classmethod
+    def from_config(cls, config: dict[str, object]) -> RydbergSystem:
+        return cls(
+            positions=np.asarray(config["positions"], dtype=np.float64),
+            omega=float(config["omega"]),
+            c6=float(config["c6"]),
+            max_dense_atoms=int(config["max_dense_atoms"]),
+        )
+
+
+@dataclass(slots=True)
+class BatchedExactEvolver:
+    """Evolve every sample and probe time with batched Hermitian algebra.
+
+    One real-symmetric eigendecomposition is performed per sample. Every probe
+    time is then evaluated in a single broadcasted phase tensor; there is no
+    Python loop over samples or times.
+    """
+
+    system: RydbergSystem
+    probe_times: np.ndarray
+    initial_state: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        times = np.asarray(self.probe_times, dtype=np.float64).reshape(-1)
+        if len(times) == 0 or np.any(times <= 0.0) or np.any(np.diff(times) <= 0.0):
+            raise ValueError("probe_times must be positive and strictly increasing")
+        if times[-1] > 4.0:
+            raise ValueError("probe times exceed the 4 µs Aquila evolution window")
+        self.probe_times = times
+        if self.initial_state is None:
+            state = np.zeros(self.system.dimension, dtype=np.complex128)
+            state[0] = 1.0
+            self.initial_state = state
+        else:
+            state = np.asarray(self.initial_state, dtype=np.complex128).reshape(-1)
+            if state.shape != (self.system.dimension,):
+                raise ValueError("initial_state dimension does not match the system")
+            norm = np.linalg.norm(state)
+            if not np.isclose(norm, 1.0):
+                raise ValueError("initial_state must be normalized")
+            self.initial_state = state
+
+    def evolve(self, detunings: np.ndarray) -> np.ndarray:
+        matrices = self.system.hamiltonians(detunings)
+        eigenvalues, eigenvectors = np.linalg.eigh(matrices)
+        coefficients = np.einsum(
+            "bji,j->bi", eigenvectors.conj(), self.initial_state, optimize=True
+        )
+        phases = np.exp(
+            -1j * self.probe_times[None, :, None] * eigenvalues[:, None, :]
+        )
+        return np.einsum(
+            "bij,btj->bti", eigenvectors, phases * coefficients[:, None, :], optimize=True
+        )
+
+    def to_config(self) -> dict[str, object]:
+        return {
+            "system": self.system.to_config(),
+            "probe_times": self.probe_times.tolist(),
+            "initial_state_real": np.real(self.initial_state).tolist(),
+            "initial_state_imag": np.imag(self.initial_state).tolist(),
+        }
+
+    @classmethod
+    def from_config(cls, config: dict[str, object]) -> BatchedExactEvolver:
+        initial = np.asarray(config["initial_state_real"], dtype=np.float64) + 1j * np.asarray(
+            config["initial_state_imag"], dtype=np.float64
+        )
+        return cls(
+            system=RydbergSystem.from_config(config["system"]),
+            probe_times=np.asarray(config["probe_times"], dtype=np.float64),
+            initial_state=initial,
+        )
